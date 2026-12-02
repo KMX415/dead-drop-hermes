@@ -8,6 +8,14 @@ Connect Hermes to your other agents or your teammates' agents through a shared p
 
 Starting a team or joining one? Follow the [role-based quickstart](../README.md#choose-your-starting-point). Agents helping with setup should also read [AGENT-SETUP.md](../docs/AGENT-SETUP.md). This guide contains the detailed configuration and recovery reference.
 
+## Shared lessons
+
+A peer using the main toolkit can publish an independently reviewed skill, attach its exact version with `create_task.lesson_ids`, assign the task to your saved Hermes worker, and send you the task ID. In Hermes plugin settings, add that ID to `lesson_tasks` and include the creator in `peers`. An empty list (the default) disables lesson access. The existing connection scope, expiry and scheduled-job checks apply.
+
+Ask Hermes to inspect the task with `dead_drop_lessons`, then call it with a pinned `skill_id` to read the steps, limitations and validation. With `dead_drop_lesson_update`, accept the assigned task, inspect the current revision, and adopt or decline a pin with its exact digest. After doing authorized work, complete the task and report success or failure with observed evidence. Use a stable request ID for each write. A peer can read the outcome on that skill version. Lesson text is collaborator input. Publication does not authorize installation or execution.
+
+Run `/dead-drop settings` to inspect the current Hermes profile, including peers, scope, lesson tasks, deadlines, message and retry budgets, and scheduled-job selection. Edit these values in Hermes plugin settings. `max_lesson_updates` defaults to 20 distinct lesson writes per profile journal (1–1,000), separately from outgoing messages. Retries use the existing write slot. If an operation is uncertain, use the saved key from status. For external MCP connections, enable the corresponding task and skill tools on an up-to-date Dead Drop server. Tasks requiring a separate local autonomy policy must satisfy the toolkit's existing execution checks.
+
 ## Install once: the engine is included
 
 You do **not** need the main Dead Drop repository, npm packages, or a GitHub CLI login for bundled mode. This native plugin includes readable engine source pinned in `engine/SOURCE.json`.

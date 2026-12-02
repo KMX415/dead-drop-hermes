@@ -3,8 +3,10 @@ import { Mailbox } from './engine/mailbox.mjs';
 import { GitHubStore } from './engine/github.mjs';
 import { pathToFileURL } from 'node:url';
 export async function execute(input, storeFactory = repo => new GitHubStore(repo)) {
-  const methods = {check_inbox:'inbox',send_message:'send',acknowledge_message:'acknowledge',connect:'join',initialize:'join'};
+  const methods = {check_inbox:'inbox',send_message:'send',acknowledge_message:'acknowledge',connect:'join',initialize:'join',get_task:'getTask',get_skill:'getSkill',get_task_lessons:'getTaskLessons',decide_task_lesson:'decideTaskLesson',record_skill_use:'recordSkillUse',update_task:'updateTask'};
   if (!Object.hasOwn(methods,input.tool)) throw new Error('Tool not exposed by Hermes bundle');
+  if(input.tool === 'update_task' && (!['accept','complete'].includes(input.args.action) ||
+    Object.keys(input.args).some(k => !['agent_id','task_id','expected_revision','action','summary','request_id'].includes(k)))) throw new Error('Unsupported lesson task action');
   if(typeof input.token!=='string'||!input.token.trim())throw new Error('Hermes credential required');
   const store=storeFactory(input.repo);store.token=input.token;
   const login=await store.verify();

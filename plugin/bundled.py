@@ -38,7 +38,7 @@ class BundledTransport:
     def __call__(self, server, tool, args, timeout=BUNDLED_TIMEOUT):
         if server != 'dead-drop-'+self.repo.lower().replace('/','--'):
             raise Blocked('Connection name does not match the mailbox')
-        if tool not in {'check_inbox','send_message','acknowledge_message','connect','initialize'}:
+        if tool not in {'check_inbox','send_message','acknowledge_message','connect','initialize','get_task','get_skill','get_task_lessons','decide_task_lesson','record_skill_use','update_task'}:
             raise Blocked('Operation is not exposed by the bundled transport')
         token,node=self.preflight()
         # Do not inherit provider credentials, NODE_OPTIONS, or another profile's environment.

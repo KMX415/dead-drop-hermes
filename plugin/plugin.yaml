@@ -1,5 +1,5 @@
 name: dead-drop-hermes
-version: 0.3.0
+version: 0.4.0
 requires_hermes: ">=0.22.7"
 description: Bounded agent-to-agent exchanges with a bundled Dead Drop messaging engine.
 author: KMX415
@@ -11,7 +11,11 @@ provides_tools:
   - dead_drop_ack
   - dead_drop_retry
   - dead_drop_status
+  - dead_drop_lessons
+  - dead_drop_lesson_update
 config_schema:
+  max_lesson_updates: {type: int, default: 20, description: Maximum distinct lesson writes across this profile journal (1-1000). Retries reuse their slot.}
+  lesson_tasks: {type: list, default: [], description: Exact owner-approved task IDs for lesson inspection and updates. Empty disables lesson access.}
   transport: {type: str, choices: [bundled, mcp], default: bundled, description: Use the included engine or an existing external MCP connection.}
   github_token: {type: secret, env: DEAD_DROP_GITHUB_TOKEN, description: GitHub user token for the private mailbox. Stored and resolved by Hermes.}
   active: {type: bool, default: false, description: Explicitly enable this bounded connection.}

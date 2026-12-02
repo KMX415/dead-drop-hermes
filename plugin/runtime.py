@@ -10,7 +10,7 @@ from contextlib import contextmanager
 
 ID = re.compile(r"^[A-Za-z0-9-]+/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 KEYS = ("transport", "server", "mailbox", "worker", "peers", "scope", "deadline", "max_messages", "max_attempts")
-DEFAULTS = dict(transport="bundled", active=False, server="", mailbox="", worker="", peers=[], scope="", deadline="", max_messages=20, max_attempts=3, wake_enabled=False, wake_job_id="")
+DEFAULTS = dict(transport="bundled", active=False, lesson_tasks=[], max_lesson_updates=20, server="", mailbox="", worker="", peers=[], scope="", deadline="", max_messages=20, max_attempts=3, wake_enabled=False, wake_job_id="")
 BUNDLED_TIMEOUT = 180
 
 class Blocked(ValueError):
@@ -34,7 +34,7 @@ def check_settings(s, now):
         raise Blocked("Configure 1-20 distinct exact peer identities.")
     if not isinstance(s["scope"],str) or not 1 <= len(s["scope"].strip()) <= 2000:
         raise Blocked("An explicit consultation scope is required.")
-    for key, maximum in (("max_messages",1000),("max_attempts",10)):
+    for key, maximum in (("max_messages",1000),("max_attempts",10),("max_lesson_updates",1000)):
         if type(s[key]) is not int or not 1 <= s[key] <= maximum:
             raise Blocked("Invalid " + key)
     try:
@@ -91,6 +91,81 @@ class Workflow:
         if not isinstance(result,dict) or result.get("isError") or "error" in result:
             raise Blocked("MCP returned an invalid result; delivery is unconfirmed.")
         return result
+
+    def settings_view(self):
+        # Use the same resolved profile and saved identity as the running workflow.
+        values = {key: self.settings[key] for key in DEFAULTS}
+        usage = {"messages":0, "lesson_updates":0}
+        path = self.directory / "exchanges.sqlite3"
+        if path.is_file():
+            from contextlib import closing
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                for tool, count in db.execute("SELECT tool,count(*) FROM writes GROUP BY tool"):
+                    if tool == "send_message":
+                        usage["messages"] = count
+                    elif tool in ("update_task","decide_task_lesson","record_skill_use"):
+                        usage["lesson_updates"] += count
+        return {**values, "used_slots":usage}
+
+    def lesson_guard(self, task_id):
+        allowed = self.settings["lesson_tasks"]
+        if not isinstance(allowed, list) or not isinstance(task_id, str) or task_id not in allowed:
+            raise Blocked("Enable this exact task ID in the profile's lesson_tasks first.")
+
+    def lesson_task(self, task_id):
+        self.lesson_guard(task_id)
+        task = self.invoke("get_task", dict(agent_id=self.settings["worker"], task_id=task_id, history_limit=1))
+        if (task.get("id") != task_id or task.get("assigneeId") != self.settings["worker"]
+                or task.get("createdBy") not in self.settings["peers"] or not task.get("lessons")):
+            raise Blocked("Expected a lesson task assigned to this worker by an approved peer.")
+        return task
+
+    def lessons(self, task_id, skill_id=None):
+        with self.db() as db:
+            self.guard(db)
+        task = self.lesson_task(task_id)
+        args = dict(agent_id=self.settings["worker"], task_id=task_id)
+        context = self.invoke("get_task_lessons", args)
+        if context.get("taskId") != task_id or context.get("revision") != task["revision"]:
+            raise Blocked("Task changed. Inspect it again.")
+        result = dict(task_id=task_id, revision=task["revision"], status=task["status"],
+                      title=task["title"], acceptance=task["acceptance"], lessons=context["lessons"])
+        if skill_id is not None:
+            pin = next((p for p in context["lessons"] if p["id"] == skill_id), None)
+            if not pin: raise Blocked("Skill is not pinned to this task.")
+            skill = self.invoke("get_skill", dict(agent_id=args["agent_id"], skill_id=skill_id))
+            if any(skill.get(k) != pin[k] for k in ("id","digest","version")):
+                raise Blocked("Skill differs from the pinned version.")
+            result["instructions"] = {k:skill[k] for k in ("whenToUse","steps","validation","limitations","evidence","status")}
+        return result
+
+    def lesson_update(self, task_id, action, request_id, summary, expected_revision=None,
+                      skill_id=None, digest=None, evidence=None):
+        if not isinstance(request_id,str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}",request_id):
+            raise Blocked("Invalid stable request ID")
+        if not isinstance(summary,str) or not 1 <= len(summary.strip()) <= 1000:
+            raise Blocked("Supply a short summary")
+        key = "lesson-" + request_id
+        args = dict(agent_id=self.settings["worker"], task_id=task_id, request_id=key)
+        if action in ("accept","complete","adopt","decline"):
+            if type(expected_revision) is not int or expected_revision < 1:
+                raise Blocked("Inspect the current task revision first.")
+            args["expected_revision"] = expected_revision
+        if action in ("accept","complete"):
+            tool = "update_task"
+            args.update(action=action,summary=summary)
+        elif action in ("adopt","decline"):
+            tool = "decide_task_lesson"
+            args.update(action=action,skill_id=skill_id,digest=digest,reason=summary)
+        elif action in ("success","failure"):
+            tool = "record_skill_use"
+            if not isinstance(evidence,list) or not 1 <= len(evidence) <= 10 or any(
+                    not isinstance(item,str) or not 1 <= len(item.strip()) <= 1000 for item in evidence):
+                raise Blocked("Provide observed evidence for this outcome.")
+            args.update(skill_id=skill_id,outcome=action,summary=summary,evidence=evidence)
+        else:
+            raise Blocked("Unknown lesson action")
+        return self.write(key,tool,args)
 
     def status(self):
         path=self.directory / "exchanges.sqlite3"
@@ -176,13 +251,24 @@ class Workflow:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             self.guard(db)
+            lesson_write = tool in ("update_task","decide_task_lesson","record_skill_use")
+            if lesson_write:
+                self.lesson_guard(args["task_id"])
             row=db.execute("SELECT * FROM writes WHERE key=?",(key,)).fetchone()
+            if lesson_write and not (row and row["result"]):
+                task = self.lesson_task(args["task_id"])
+                if tool != "update_task" and not any(p["id"] == args.get("skill_id") for p in task["lessons"]):
+                    raise Blocked("Skill is not pinned to this task.")
             if row:
                 if row["payload"]!=payload or row["tool"]!=tool: raise Blocked("Retry payload changed; original preserved")
                 if row["result"]: return json.loads(row["result"])
                 if row["lease"]>self.now(): raise Blocked("Write is in flight; retry after its current lease")
                 if row["attempts"]>=self.settings["max_attempts"]: raise Blocked("Retry budget exhausted; owner decision required")
             else:
+                if lesson_write:
+                    spent = db.execute("SELECT count(*) FROM writes WHERE tool IN ('update_task','decide_task_lesson','record_skill_use')").fetchone()[0]
+                    if spent >= self.settings["max_lesson_updates"]:
+                        raise Blocked("Lesson update budget exhausted.")
                 count=db.execute("SELECT count(*) FROM writes WHERE tool='send_message'").fetchone()[0]
                 if tool=="send_message" and count>=self.settings["max_messages"]: raise Blocked("Message budget exhausted; owner decision required")
                 db.execute("INSERT INTO writes(key,tool,payload,updated) VALUES (?,?,?,?)",(key,tool,payload,self.now()))
@@ -193,6 +279,21 @@ class Workflow:
                 if tool=="send_message":
                     expected={"from":args["agent_id"],"to":args["to"],"body":args["body"],"kind":args["kind"],"requestId":args["request_id"],"replyTo":args.get("reply_to")}
                     if not isinstance(result.get("id"),str) or any(result.get(k)!=v for k,v in expected.items()): raise Blocked("Send receipt mismatch; delivery unconfirmed")
+                elif lesson_write:
+                    if tool == "update_task":
+                        ok = result.get("id") == args["task_id"] and any(
+                            h.get("requestId") == key and h.get("actorId") == args["agent_id"] for h in result.get("history",[]))
+                    elif tool == "decide_task_lesson":
+                        ok = result.get("taskId") == args["task_id"] and any(
+                            p.get("id") == args["skill_id"] and p.get("digest") == args["digest"]
+                            for p in result.get("lessons",[]))
+                    else:
+                        ok = result.get("id") == args["skill_id"] and any(
+                            u.get("taskId") == args["task_id"] and u.get("actorId") == args["agent_id"]
+                            and u.get("outcome") == args["outcome"] and u.get("summary") == args["summary"].strip()
+                            for u in result.get("uses",[]))
+                    if not ok: raise Blocked("Lesson receipt mismatch")
+                    result = dict(confirmed=True,operation_key=key,task_id=args["task_id"])
                 elif result.get("acknowledged") is not True or result.get("message_id")!=args["message_id"]:
                     raise Blocked("Acknowledgment receipt mismatch")
             except Exception:

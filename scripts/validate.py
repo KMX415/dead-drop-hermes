@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(dir=root/"runtime") as home:
     from hermes_cli.plugin_dev import _doctor_runtime
     with _doctor_runtime(root/"plugin") as host:
         assert len(host.manager.list_automation_blueprints())==1
-        assert len(host.registered_tools)==5
+        assert len(host.registered_tools)==7
         host.manager.unload()
         assert not host.manager.list_automation_blueprints()
     print("Native blueprint registration and unload passed")

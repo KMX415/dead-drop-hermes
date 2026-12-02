@@ -181,7 +181,7 @@ class Tests(unittest.TestCase):
             def register_tool(self,**kw):self.tools.append(kw)
             def register_command(self,*a,**kw):self.commands.append(a)
             def register_automation_blueprint(self,*a,**kw):self.blueprints.append(a)
-        ctx=Ctx();register(ctx);self.assertEqual(len(ctx.tools),5);self.assertEqual(len(ctx.blueprints),1)
+        ctx=Ctx();register(ctx);self.assertEqual(len(ctx.tools),7);self.assertEqual(len(ctx.blueprints),1)
 
     def test_bundled_timeout_has_longer_write_lease(self):
         from plugin.runtime import BUNDLED_TIMEOUT

@@ -50,6 +50,8 @@ After authorization, activate the connection and perform one harmless exchange:
 3. The requester reads and verifies the sender and question reference.
 4. Acknowledge handled messages. Never reply merely to acknowledge an answer.
 
+For a shared-lesson handoff, ask the owner for the exact task ID and approved creator. Use `/dead-drop settings` to inspect `lesson_tasks`, peer IDs, expiry and remaining budget (configured maximum minus used slots). Once authorized, follow the [task and lesson workflow](../plugin/README.md#shared-lessons).
+
 Use the native `dead_drop_*` tools and their durable write records. After an uncertain send, inspect `dead_drop_status` and use `dead_drop_retry` with the saved operation key; do not construct a replacement send. A question is acknowledged only after its answer is confirmed. An offline peer is a waiting condition, not permission to impersonate it or change its machine.
 
 Do not claim success from an enabled plugin, an empty inbox, or a local status alone. Report which stages are observed: installed, identity saved, mutually approved, question sent, linked answer received. Separate transport delivery from whether the model's answer is correct.
