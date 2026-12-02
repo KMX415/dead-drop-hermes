@@ -9,6 +9,17 @@ from plugin.runtime import Blocked
 
 WORKER='owner/11111111-1111-1111-1111-111111111111'
 class NativeBundleTests(unittest.TestCase):
+    def test_rejected_token_during_connect(self):
+        for code, pending in [('AUTH_BEFORE_OPERATION',False),('AUTH_DURING_OPERATION',True)]:
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as folder:
+                transport=BundledTransport('owner/box')
+                rejection=SimpleNamespace(returncode=1,stdout=json.dumps({'ok':False,'code':code}))
+                with patch.object(transport,'preflight',return_value=('synthetic-test-token','node')), patch('plugin.bundled.subprocess.run',return_value=rejection):
+                    with self.assertRaisesRegex(Blocked,'owner/box.*401.*DEAD_DROP_GITHUB_TOKEN'):
+                        connect(folder,{'mailbox':'owner/box'},transport)
+                self.assertEqual((Path(folder)/'connect-pending.json').exists(),pending)
+                self.assertFalse((Path(folder)/'worker.json').exists())
+
     def test_missing_profile_secret_fails_before_subprocess(self):
         with patch('plugin.bundled.subprocess.run') as run:
             with self.assertRaises(Blocked):BundledTransport('owner/box',lambda name:None)('dead-drop-owner--box','check_inbox',{})

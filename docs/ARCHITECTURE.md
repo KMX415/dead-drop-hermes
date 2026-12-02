@@ -12,6 +12,6 @@ The workflow stores an immutable connection binding and a write journal in profi
 
 Incoming messages are retained only after exact recipient, peer and kind filtering. An answer needs an observed confirmed parent question from that peer. Outgoing replies to answers or updates are rejected. Scope text is a human-readable constraint for the agent, not a semantic verifier of arbitrary content.
 
-Installation registers five tools, a status command, and a blueprint. Registration does not open the mailbox or start work. Native unload removes those registrations. The optional Desktop pane uses its own read-only backend namespace and does not own workflow state.
+Installation registers seven tools, a status command, and a blueprint. Registration does not open the mailbox or start work. Native unload removes those registrations. The optional Desktop pane uses its own read-only backend namespace and does not own workflow state.
 
 The bundled storage adapter reads legacy and segmented formats and writes back in the observed format. Segmented snapshots are pinned to a Git commit, verified by content hashes, and published by a non-forced reference update. The plugin exposes no migration operation. A cold bundled operation may take up to 180 seconds; its 210-second journal lease exceeds that bound. MCP retains its 30-second operation and 60-second lease. GitHub responses and bridge outputs remain bounded independently of the 32 MB logical snapshot limit.

@@ -12,12 +12,25 @@ ID = re.compile(r"^[A-Za-z0-9-]+/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 KEYS = ("transport", "server", "mailbox", "worker", "peers", "scope", "deadline", "max_messages", "max_attempts")
 DEFAULTS = dict(transport="bundled", active=False, lesson_tasks=[], max_lesson_updates=20, server="", mailbox="", worker="", peers=[], scope="", deadline="", max_messages=20, max_attempts=3, wake_enabled=False, wake_job_id="")
 BUNDLED_TIMEOUT = 180
+# ECMAScript String.trim() characters used by the mailbox when storing skill reports.
+SKILL_TRIM = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
 class Blocked(ValueError):
     pass
 
+class MailboxAuthenticationError(Blocked):
+    def __init__(self, mailbox, *, before_operation):
+        self.before_operation = before_operation
+        super().__init__(f"GitHub rejected the token for {mailbox} (HTTP 401). Replace DEAD_DROP_GITHUB_TOKEN in this Hermes profile's plugin secret settings. Keep the same mailbox and worker identity.")
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+def check_slot_limits(settings):
+    for key in ("max_messages", "max_lesson_updates"):
+        value = settings[key]
+        if type(value) is not int or not 1 <= value <= 1000:
+            raise Blocked(f"{key} must be a whole number from 1 to 1000. In YAML, write 100 without quotes.")
 
 def check_settings(s, now):
     if s.get("transport") not in {"bundled","mcp"}:
@@ -34,9 +47,9 @@ def check_settings(s, now):
         raise Blocked("Configure 1-20 distinct exact peer identities.")
     if not isinstance(s["scope"],str) or not 1 <= len(s["scope"].strip()) <= 2000:
         raise Blocked("An explicit consultation scope is required.")
-    for key, maximum in (("max_messages",1000),("max_attempts",10),("max_lesson_updates",1000)):
-        if type(s[key]) is not int or not 1 <= s[key] <= maximum:
-            raise Blocked("Invalid " + key)
+    check_slot_limits(s)
+    if type(s["max_attempts"]) is not int or not 1 <= s["max_attempts"] <= 10:
+        raise Blocked("Invalid max_attempts")
     try:
         deadline=datetime.fromisoformat(s["deadline"].replace("Z","+00:00"))
         if deadline.tzinfo is None or deadline.timestamp() <= now:
@@ -73,11 +86,13 @@ class Workflow:
         expected="dead-drop-"+s["mailbox"].lower().replace("/","--")
         if s["server"] != expected:
             raise Blocked("MCP server name does not match the selected mailbox.")
-        binding=canonical({k:s[k] for k in KEYS})
+        binding={k:s[k] for k in KEYS}
+        db.execute("INSERT OR IGNORE INTO meta VALUES ('binding',?)",(canonical(binding),))
         row=db.execute("SELECT value FROM meta WHERE key='binding'").fetchone()
-        if row and row[0]!=binding:
+        saved=json.loads(row[0])
+        # Older journals include the original message cap. Usage lives in writes.
+        if any(saved.get(k)!=binding[k] for k in KEYS if k!="max_messages"):
             raise Blocked("Connection scope changed. Restore the saved settings; use a new dedicated profile for a new scope. History was preserved.")
-        db.execute("INSERT OR IGNORE INTO meta VALUES ('binding',?)",(binding,))
 
     def invoke(self, tool, args):
         timeout=BUNDLED_TIMEOUT if self.settings["transport"]=="bundled" else 30
@@ -94,6 +109,7 @@ class Workflow:
 
     def settings_view(self):
         # Use the same resolved profile and saved identity as the running workflow.
+        check_slot_limits(self.settings)
         values = {key: self.settings[key] for key in DEFAULTS}
         usage = {"messages":0, "lesson_updates":0}
         path = self.directory / "exchanges.sqlite3"
@@ -105,7 +121,9 @@ class Workflow:
                         usage["messages"] = count
                     elif tool in ("update_task","decide_task_lesson","record_skill_use"):
                         usage["lesson_updates"] += count
-        return {**values, "used_slots":usage}
+        remaining = {"messages":max(0,values["max_messages"]-usage["messages"]),
+                     "lesson_updates":max(0,values["max_lesson_updates"]-usage["lesson_updates"])}
+        return {**values, "used_slots":usage, "remaining_slots":remaining}
 
     def lesson_guard(self, task_id):
         allowed = self.settings["lesson_tasks"]
@@ -129,7 +147,8 @@ class Workflow:
         if context.get("taskId") != task_id or context.get("revision") != task["revision"]:
             raise Blocked("Task changed. Inspect it again.")
         result = dict(task_id=task_id, revision=task["revision"], status=task["status"],
-                      title=task["title"], acceptance=task["acceptance"], lessons=context["lessons"])
+                      title=task["title"], description=task.get("description",""),
+                      acceptance=task["acceptance"], lessons=context["lessons"])
         if skill_id is not None:
             pin = next((p for p in context["lessons"] if p["id"] == skill_id), None)
             if not pin: raise Blocked("Skill is not pinned to this task.")
@@ -178,11 +197,12 @@ class Workflow:
             return {"state":"not_connected", "active":self.settings["active"], "pending":[], "completed":0, "note":"No exchange observed. Registration is not proof of a live peer."}
         with self.db() as db:
             rows=[dict(r) for r in db.execute("SELECT key,tool,attempts,result IS NOT NULL AS completed,error,updated FROM writes ORDER BY updated DESC LIMIT 50")]
+            pending=[dict(r) for r in db.execute("SELECT key,tool,attempts,0 AS completed,error,updated FROM writes WHERE result IS NULL ORDER BY updated DESC")]
             total=db.execute("SELECT count(*) FROM writes WHERE result IS NOT NULL").fetchone()[0]
             observation=db.execute("SELECT value FROM meta WHERE key='observation'").fetchone()
         try: check_settings(self.settings,self.now()); state="enabled"
         except Blocked: state="disabled_or_expired"
-        return {"state":state,"active":self.settings["active"],"completed":total,"pending":[r for r in rows if not r["completed"]],"recent":rows,"last_observation":json.loads(observation[0]) if observation else None,"note":"Delivery confirmation is not peer execution, review, or owner approval."}
+        return {"state":state,"active":self.settings["active"],"completed":total,"pending":pending,"recent":rows,"last_observation":json.loads(observation[0]) if observation else None,"note":"Delivery confirmation is not peer execution, review, or owner approval."}
 
     def inbox(self, after=0):
         if type(after) is not int or after<0: raise Blocked("Invalid inbox cursor")
@@ -271,11 +291,18 @@ class Workflow:
                 if row["attempts"]>=self.settings["max_attempts"]: raise Blocked("Retry budget exhausted; owner decision required")
             else:
                 if lesson_write:
+                    if "expected_revision" in args and args["expected_revision"] != task["revision"]:
+                        raise Blocked(f"Stale task revision. Inspect dead_drop_lessons again and use the current task revision ({task['revision']}). No write attempted.")
+                    if tool == "record_skill_use":
+                        decision = next((entry for entry in reversed(task.get("lessonDecisions", []))
+                                         if entry["actorId"] == args["agent_id"] and entry["id"] == args["skill_id"]), {})
+                        if task["status"] != "completed" or decision.get("action") != "adopt":
+                            raise Blocked("A use report requires a completed task and a lesson adopted by this worker.")
                     spent = db.execute("SELECT count(*) FROM writes WHERE tool IN ('update_task','decide_task_lesson','record_skill_use')").fetchone()[0]
                     if spent >= self.settings["max_lesson_updates"]:
-                        raise Blocked("Lesson update budget exhausted.")
+                        raise Blocked("Lesson update budget exhausted. Check /dead-drop settings; the owner can raise Max lesson updates in this profile.")
                 count=db.execute("SELECT count(*) FROM writes WHERE tool='send_message'").fetchone()[0]
-                if tool=="send_message" and count>=self.settings["max_messages"]: raise Blocked("Message budget exhausted; owner decision required")
+                if tool=="send_message" and count>=self.settings["max_messages"]: raise Blocked("Message budget exhausted. Check /dead-drop settings; the owner can raise Max messages in this profile.")
                 db.execute("INSERT INTO writes(key,tool,payload,updated) VALUES (?,?,?,?)",(key,tool,payload,self.now()))
             db.execute("UPDATE writes SET attempts=attempts+1,lease=?,updated=? WHERE key=?",(self.now()+(BUNDLED_TIMEOUT+30 if self.settings["transport"]=="bundled" else 60),self.now(),key))
             db.commit() # exact payload and attempt survive a crash before external effect
@@ -291,16 +318,25 @@ class Workflow:
                     elif tool == "decide_task_lesson":
                         ok = result.get("taskId") == args["task_id"] and any(
                             p.get("id") == args["skill_id"] and p.get("digest") == args["digest"]
+                            and p.get("decision") == args["action"]
                             for p in result.get("lessons",[]))
                     else:
+                        # The engine trims each entry and keeps its first occurrence in order.
+                        expected_evidence = list(dict.fromkeys(item.strip(SKILL_TRIM) for item in args["evidence"]))
                         ok = result.get("id") == args["skill_id"] and any(
                             u.get("taskId") == args["task_id"] and u.get("actorId") == args["agent_id"]
-                            and u.get("outcome") == args["outcome"] and u.get("summary") == args["summary"].strip()
+                            and u.get("outcome") == args["outcome"] and u.get("summary") == args["summary"].strip(SKILL_TRIM)
+                            and u.get("evidence") == expected_evidence
                             for u in result.get("uses",[]))
                     if not ok: raise Blocked("Lesson receipt mismatch")
                     result = dict(confirmed=True,operation_key=key,task_id=args["task_id"])
+                    if tool == "update_task" and args["action"] == "complete":
+                        result["next_step"] = "Task completion confirmed. For a lesson you adopted and used, record the observed lesson outcome separately with action success or failure, the pinned skill_id, and evidence. Skip use reports for declined or unused lessons."
                 elif result.get("acknowledged") is not True or result.get("message_id")!=args["message_id"]:
                     raise Blocked("Acknowledgment receipt mismatch")
+            except MailboxAuthenticationError as exc:
+                db.execute("UPDATE writes SET lease=0,error=?,updated=? WHERE key=?",(str(exc),self.now(),key))
+                raise Blocked(f"{exc} Retry the saved operation key within its attempt budget.") from None
             except Exception:
                 db.execute("UPDATE writes SET lease=0,error='Unconfirmed delivery; retry exact payload',updated=? WHERE key=?",(self.now(),key))
                 raise Blocked("Delivery unconfirmed. Exact payload retained; retry the same call within its attempt budget.") from None

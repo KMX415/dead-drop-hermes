@@ -5,8 +5,9 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
-from plugin.runtime import Workflow, Blocked
+from plugin.runtime import Workflow, Blocked, MailboxAuthenticationError
 W="owner/11111111-1111-1111-1111-111111111111"
 P="peer/22222222-2222-2222-2222-222222222222"
 class Transport:
@@ -25,6 +26,28 @@ class Transport:
             return {"ok":True,"result":m}
         return {"ok":True,"result":{"acknowledged":True,"message_id":args["message_id"]}}
 class Tests(unittest.TestCase):
+    def test_settings_command_requires_whole_number_limits(self):
+        from plugin import register
+        settings = {}
+        ctx = Mock()
+        ctx.get_config.side_effect = lambda key, default: settings.get(key, default)
+        ctx.current_cron_execution.return_value = None
+        register(ctx)
+        command = ctx.register_command.call_args.kwargs["handler"]
+        storage = Mock()
+        storage.plugin_data_dir.return_value = Path(self.tmp.name)
+        with patch.dict("sys.modules", {"plugins.plugin_storage": storage}):
+            self.assertEqual(json.loads(command("settings"))["remaining_slots"], {"messages":20,"lesson_updates":20})
+            for key, counter in (("max_messages","messages"),("max_lesson_updates","lesson_updates")):
+                for value in ("100", 1.5, True, None, 0, 1001):
+                    with self.subTest(key=key,value=value):
+                        settings[key] = value
+                        self.assertEqual(json.loads(command("settings")), {"error":
+                            f"{key} must be a whole number from 1 to 1000. In YAML, write 100 without quotes."})
+                for value in (1, 100, 1000):
+                    settings[key] = value
+                    self.assertEqual(json.loads(command("settings"))["remaining_slots"][counter],value)
+                del settings[key]
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.t=Transport();self.clock=[100]
         self.s=dict(active=True,server="dead-drop-owner--box",mailbox="owner/box",worker=W,peers=[P],scope="Public documentation review only",deadline="2099-01-01T00:00:00Z",max_messages=5,max_attempts=2)
@@ -36,6 +59,17 @@ class Tests(unittest.TestCase):
         self.s["active"]=False
         with self.assertRaises(Blocked):self.new().inbox()
         self.assertEqual(self.t.calls,[])
+
+    def test_rejected_token_retains_exact_write_for_retry(self):
+        def rejected(*args, **kwargs):
+            raise MailboxAuthenticationError('owner/box',before_operation=True)
+        self.w.call=rejected
+        with self.assertRaisesRegex(Blocked,'owner/box.*401.*saved operation key'):
+            self.w.send(P,'question','auth-key')
+        self.w.call=self.t
+        pending, = self.w.status()['pending']
+        self.w.retry(pending['key'])
+        self.assertEqual(len(self.t.messages),1)
     def test_expiry(self):
         self.s["deadline"]="1970-01-01T00:00:01Z"
         with self.assertRaises(Blocked):self.new().send(P,"q","key")
@@ -70,9 +104,40 @@ class Tests(unittest.TestCase):
         self.s["max_messages"]=1;w=self.new();w.send(P,"q","key")
         with self.assertRaises(Blocked):w.send(P,"q","other")
     def test_reconfigure_preserves_history(self):
-        self.w.send(P,"q","key");self.s["max_messages"]=100
-        with self.assertRaises(Blocked):self.new().send(P,"q","other")
-        self.assertEqual(self.w.status()["completed"],1)
+        self.s["max_messages"]=20
+        wf=self.new()
+        for i in range(20):
+            wf.send(P,"q",str(i))
+        with self.assertRaisesRegex(Blocked,"Max messages"): wf.send(P,"q","20")
+        self.s["max_messages"]=100
+        restarted=self.new()
+        self.assertEqual(restarted.settings_view()["remaining_slots"]["messages"],80)
+        restarted.send(P,"q","20")
+        restarted.send(P,"q","20")
+        self.assertEqual(len(self.t.messages),21)
+        self.s["max_messages"]=10
+        self.assertEqual(self.new().settings_view()["remaining_slots"]["messages"],0)
+        with self.assertRaisesRegex(Blocked,"Max messages"):self.new().send(P,"q","next")
+        self.s["peers"]=[P,"other/33333333-3333-3333-3333-333333333333"]
+        with self.assertRaisesRegex(Blocked,"scope changed"):self.new().send(P,"q","other")
+    def test_old_pending_write_remains_visible_after_budget_increase(self):
+        self.s["max_messages"]=20
+        wf=self.new()
+        self.t.lose=True
+        with self.assertRaisesRegex(Blocked,"unconfirmed"):wf.send(P,"q","first")
+        for i in range(18):
+            wf.send(P,"q",str(i))
+        self.s["max_messages"]=100
+        wf=self.new()
+        for i in range(18,99):
+            wf.send(P,"q",str(i))
+        with self.assertRaisesRegex(Blocked,"Max messages"):wf.send(P,"q","over")
+        self.assertEqual(wf.settings_view()["remaining_slots"]["messages"],0)
+        pending, = wf.status()["pending"]
+        wf.retry(pending["key"])
+        self.assertEqual(wf.status()["pending"],[])
+        self.assertEqual(len(self.t.messages),100)
+
     def test_no_broadcast_or_unknown(self):
         self.incoming(to="team");self.incoming(sender="unknown");self.incoming()
         self.assertEqual(len(self.w.inbox()["messages"]),1)
@@ -151,6 +216,23 @@ class Tests(unittest.TestCase):
         self.s["active"]=True
         self.assertEqual(self.new().retry("hermes-key")["id"],sent["id"])
         self.assertEqual(len(self.t.calls),1)
+
+    def test_resume_pending_after_pause_only_from_approved_job(self):
+        self.s.update(wake_enabled=True,wake_job_id="approved-job")
+        run={"job_id":"approved-job"}
+        self.t.lose=True
+        with self.assertRaisesRegex(Blocked,"unconfirmed"):
+            self.new(run).send(P,"Check fixture","pause")
+        self.s["active"]=False
+        with self.assertRaises(Blocked):self.new(run).retry("hermes-pause")
+        self.s.update(active=True,wake_enabled=False)
+        with self.assertRaises(Blocked):self.new(run).retry("hermes-pause")
+        self.s["wake_enabled"]=True
+        with self.assertRaises(Blocked):self.new({"job_id":"other"}).retry("hermes-pause")
+        self.assertEqual(len(self.t.calls),1)
+        receipt=self.new(run).retry("hermes-pause")
+        self.assertEqual([receipt["id"]],[m["id"] for m in self.t.messages])
+        self.assertEqual(self.new(run).status()["pending"],[])
     def test_concurrent_send_single_effect(self):
         import threading
         from concurrent.futures import ThreadPoolExecutor

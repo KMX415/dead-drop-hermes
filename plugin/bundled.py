@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from .runtime import Blocked, BUNDLED_TIMEOUT
+from .runtime import Blocked, BUNDLED_TIMEOUT, MailboxAuthenticationError
 
 class BundledTransport:
     def __init__(self, repo, secret_reader=None):
@@ -50,10 +50,15 @@ class BundledTransport:
                 input=json.dumps(request),capture_output=True,text=True,encoding='utf-8',
                 timeout=min(timeout,BUNDLED_TIMEOUT),env=env,
                 creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-            if result.returncode or len(result.stdout)>3000000:return {'ok':False}
-            return json.loads(result.stdout)
+            if len(result.stdout)>3000000:return {'ok':False}
+            envelope=json.loads(result.stdout)
         except (OSError,subprocess.TimeoutExpired,ValueError):
             return {'ok':False}
+        if result.returncode:
+            if isinstance(envelope,dict) and envelope.get('ok') is False and envelope.get('code') in ('AUTH_BEFORE_OPERATION','AUTH_DURING_OPERATION'):
+                raise MailboxAuthenticationError(self.repo,before_operation=envelope['code']=='AUTH_BEFORE_OPERATION')
+            return {'ok':False}
+        return envelope
 
 
 def connect(directory, settings, transport, *, scheduled=False, initialize=False):
@@ -75,8 +80,14 @@ def connect(directory, settings, transport, *, scheduled=False, initialize=False
             json.dump({'repo':repo,'operation':'connect','status':'unconfirmed'},f)
     except FileExistsError:
         raise Blocked('A prior connect is unconfirmed. Inspect mailbox workers before joining again') from None
-    result=transport('dead-drop-'+repo.lower().replace('/','--'),'initialize' if initialize else 'connect',
-                     {'label':'Hermes','task':'Owner-authorized collaboration'})
+    try:
+        result=transport('dead-drop-'+repo.lower().replace('/','--'),'initialize' if initialize else 'connect',
+                         {'label':'Hermes','task':'Owner-authorized collaboration'})
+    except MailboxAuthenticationError as exc:
+        if exc.before_operation:
+            pending.unlink()
+            raise Blocked(f"{exc} Retry the original connect command.") from None
+        raise Blocked(f"{exc} Connect is unconfirmed. Inspect mailbox workers before retrying.") from None
     from .runtime import ID
     worker=result.get('result',{}).get('id') if result.get('ok') else None
     if not isinstance(worker,str) or not ID.fullmatch(worker):

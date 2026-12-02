@@ -9,7 +9,12 @@ export async function execute(input, storeFactory = repo => new GitHubStore(repo
     Object.keys(input.args).some(k => !['agent_id','task_id','expected_revision','action','summary','request_id'].includes(k)))) throw new Error('Unsupported lesson task action');
   if(typeof input.token!=='string'||!input.token.trim())throw new Error('Hermes credential required');
   const store=storeFactory(input.repo);store.token=input.token;
-  const login=await store.verify();
+  let login;
+  try { login=await store.verify(); }
+  catch (error) {
+    if (error?.status === 401) throw Object.assign(new Error('Authentication failed before operation'), {code:'AUTH_BEFORE_OPERATION'});
+    throw error;
+  }
   // Existing private mailbox only. Creating repositories/branches is separate owner work.
   if(input.tool==='initialize')await store.initialize();
   await store.read();
@@ -22,9 +27,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     let input='';for await(const chunk of process.stdin){input+=chunk;if(input.length>100000)throw new Error('Input too large');}
     const result=await execute(JSON.parse(input));
     process.stdout.write(JSON.stringify({ok:true,result}));
-  } catch {
+  } catch (error) {
     // Never emit the request, credentials, response bodies, or raw provider errors.
-    process.stdout.write(JSON.stringify({ok:false,error:'Bundled engine operation failed; outcome may be uncertain'}));
+    const code = error?.code === 'AUTH_BEFORE_OPERATION' ? 'AUTH_BEFORE_OPERATION' :
+      error?.status === 401 ? 'AUTH_DURING_OPERATION' : undefined;
+    process.stdout.write(JSON.stringify({ok:false,code,error:'Bundled engine operation failed; outcome may be uncertain'}));
     process.exitCode=1;
   }
 }
