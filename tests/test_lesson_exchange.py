@@ -37,6 +37,10 @@ class LessonExchange(unittest.TestCase):
             wf.settings["peers"] = [seed["peer"]]
             def change(action,key,**kw):
                 return wf.lesson_update(task,action,key,"Fixture verified",**kw)
+            with self.assertRaisesRegex(Blocked,"skill_id"):
+                change("success","missing",evidence=["Checked"])
+            with self.assertRaisesRegex(Blocked,"digest"):
+                change("adopt","missing",expected_revision=1,skill_id=skill)
             context = wf.lessons(task,skill)
             self.assertEqual(context["instructions"]["steps"], ["Read the diff"])
             change("accept","start",expected_revision=context["revision"])

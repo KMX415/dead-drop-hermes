@@ -147,6 +147,11 @@ class Workflow:
             raise Blocked("Supply a short summary")
         key = "lesson-" + request_id
         args = dict(agent_id=self.settings["worker"], task_id=task_id, request_id=key)
+        if action in ("adopt","decline","success","failure") and (
+                not isinstance(skill_id,str) or not skill_id.strip()):
+            raise Blocked("Supply skill_id from dead_drop_lessons for this action.")
+        if action in ("adopt","decline") and (not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest)):
+            raise Blocked("Supply the pinned SHA-256 digest from dead_drop_lessons.")
         if action in ("accept","complete","adopt","decline"):
             if type(expected_revision) is not int or expected_revision < 1:
                 raise Blocked("Inspect the current task revision first.")
